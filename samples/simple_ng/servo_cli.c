@@ -1,24 +1,25 @@
-/** \file
- * \brief Simple EtherCAT servo velocity control (PV mode).
+﻿/** \file
+ * \brief 简单 EtherCAT 伺服速度控制程序（PV 模式）。
  *
- * Drive handles acceleration/deceleration internally via
- * profile acceleration (0x6083) and deceleration (0x6084).
- * Master only writes target velocity (0x60FF).
+ * 加减速由驱动器内部根据轮廓加速度（0x6083）
+ * 和轮廓减速度（0x6084）完成。
+ * 主站只负责写目标速度（0x60FF）。
  *
- * Usage:
- *   servo_cli IFACE enable [cycle_us]    Enable servo, prompt for velocity
- *   servo_cli IFACE status [cycle_us]    Show servo diagnostics
- *   servo_cli IFACE fault-reset [cycle_us]  Reset servo fault
+ * 使用方法：
+ *   servo_cli IFACE enable [cycle_us]       使能伺服，并等待输入速度
+ *   servo_cli IFACE status [cycle_us]       查看伺服诊断信息
+ *   servo_cli IFACE fault-reset [cycle_us]  复位伺服故障
  *
- * Flow:
- *   1. "enable"  → bus init, OP, CiA402 enable, wait for input
- *   2. type a number (e.g. 50000) → motor runs at that velocity
- *   3. Ctrl-C    → stops motion, stays in OP, back to prompt
- *   4. Ctrl-C at prompt (or 'q') → safe shutdown
+ * 操作流程：
+ *   1. 执行 "enable"：初始化总线，进入 OP，完成 CiA402 使能，等待输入
+ *   2. 输入速度值（例如 50000）：电机按该速度运行
+ *   3. 运行过程中按 Ctrl-C：停止当前运动，保持 OP 状态，回到命令行
+ *   4. 命令行下按 Ctrl-C 或输入 'q'：执行安全退出
  */
 
 #include "soem/soem.h"
 #include <errno.h>
+#include <ctype.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,7 +27,8 @@
 #include <sys/select.h>
 #include <unistd.h>
 
-#define SERVO_SLAVE       1
+#define SERVO_AXES        2
+#define FIRST_SERVO_SLAVE 1
 #define DEFAULT_CYCLE_US  1000
 #define IO_MAP_SIZE       4096
 
@@ -37,10 +39,10 @@
 #define ACCEL_DEFAULT 8000000
 #define DECEL_DEFAULT 8000000
 
-/* ---- state shared with signal handler ---- */
-static volatile sig_atomic_t g_running    = 1;  /* whole program */
-static volatile sig_atomic_t g_in_motion  = 0;  /* motor is spinning */
-static volatile sig_atomic_t g_stop_motion = 0; /* request to stop motor */
+/* ---- 信号处理相关的全局状态 ---- */
+static volatile sig_atomic_t g_running    = 1;  /* 主程序运行标志 */
+static volatile sig_atomic_t g_in_motion  = 0;  /* 电机运动中标志 */
+static volatile sig_atomic_t g_stop_motion = 0; /* 请求停止当前运动 */
 
 static void on_signal(int sig)
 {
@@ -49,7 +51,7 @@ static void on_signal(int sig)
    else             g_running = 0;
 }
 
-/* ---- PDO layout ---- */
+/* ---- PDO 映射结构 ---- */
 typedef struct {
    int present, bit_offset, bit_length;
 } PdoEntry;
@@ -62,16 +64,26 @@ typedef struct {
 } ServoMap;
 
 typedef struct {
+   uint16          slave;
+   ServoMap        map;
+   int             enabled;
+   int32           target_velocity;
+} ServoAxis;
+
+typedef struct {
    ecx_contextt    ctx;
    uint8           iomap[IO_MAP_SIZE];
-   ServoMap        map;
+   ServoAxis       axis[SERVO_AXES];
+   int             axis_count;
    pthread_t       thread;
    volatile int    thread_run;
    int             expected_wkc, wkc, cycle, bad_wkc;
    uint32          cycle_us, cycle_ns;
 } ServoBus;
 
-/* ---- tiny helpers ---- */
+static ServoBus *g_pdo_bus;
+
+/* ---- 基础辅助函数 ---- */
 static int roundtrip(ServoBus *b)
    { ecx_send_processdata(&b->ctx); return ecx_receive_processdata(&b->ctx, EC_TIMEOUTRET); }
 
@@ -81,7 +93,7 @@ static void sleep_cyc(ServoBus *b, int n) {
 
 static void drain_errs(ecx_contextt *c) { while (c->ecaterror) ecx_elist2string(c); }
 
-/* ---- PDO access ---- */
+/* ---- PDO 读写接口 ---- */
 static uint8 *e_ptr(ec_slavet *s, const PdoEntry *e, int out) {
    if (!e->present || (e->bit_offset & 7)) return NULL;
    return (out ? s->outputs : s->inputs) + e->bit_offset / 8;
@@ -104,15 +116,21 @@ static int32 pdo_r32(ec_slavet *s, const PdoEntry *e) {
    if (p && e->bit_length == 32) { memcpy(&v, p, 4); v = etohl(v); } return v;
 }
 
-/* ---- SDO access ---- */
-static int sdo_r8 (ecx_contextt *c, uint16 i, uint8  su, uint8  *v) { int sz=1; return ecx_SDOread(c,SERVO_SLAVE,i,su,FALSE,&sz,v,EC_TIMEOUTRXM)>0; }
-static int sdo_r16(ecx_contextt *c, uint16 i, uint8  su, uint16 *v) { int sz=2; if(ecx_SDOread(c,SERVO_SLAVE,i,su,FALSE,&sz,v,EC_TIMEOUTRXM)<=0)return 0; *v=etohs(*v); return 1; }
-static int sdo_r32(ecx_contextt *c, uint16 i, uint8  su, uint32 *v) { int sz=4; if(ecx_SDOread(c,SERVO_SLAVE,i,su,FALSE,&sz,v,EC_TIMEOUTRXM)<=0)return 0; *v=etohl(*v); return 1; }
-static int sdo_w8 (ecx_contextt *c, uint16 i, uint8  su, uint8  v) { return ecx_SDOwrite(c,SERVO_SLAVE,i,su,FALSE,1,&v,EC_TIMEOUTRXM)>0; }
-static int sdo_w16(ecx_contextt *c, uint16 i, uint8  su, uint16 v) { uint16 x=htoes(v); return ecx_SDOwrite(c,SERVO_SLAVE,i,su,FALSE,2,&x,EC_TIMEOUTRXM)>0; }
-static int sdo_w32(ecx_contextt *c, uint16 i, uint8  su, uint32 v) { uint32 x=htoel(v); return ecx_SDOwrite(c,SERVO_SLAVE,i,su,FALSE,4,&x,EC_TIMEOUTRXM)>0; }
+/* ---- SDO 读写接口 ---- */
+static int sdo_r8 (ecx_contextt *c, uint16 slave, uint16 i, uint8 su, uint8 *v)
+   { int sz=1; return ecx_SDOread(c,slave,i,su,FALSE,&sz,v,EC_TIMEOUTRXM)>0; }
+static int sdo_r16(ecx_contextt *c, uint16 slave, uint16 i, uint8 su, uint16 *v)
+   { int sz=2; if(ecx_SDOread(c,slave,i,su,FALSE,&sz,v,EC_TIMEOUTRXM)<=0)return 0; *v=etohs(*v); return 1; }
+static int sdo_r32(ecx_contextt *c, uint16 slave, uint16 i, uint8 su, uint32 *v)
+   { int sz=4; if(ecx_SDOread(c,slave,i,su,FALSE,&sz,v,EC_TIMEOUTRXM)<=0)return 0; *v=etohl(*v); return 1; }
+static int sdo_w8 (ecx_contextt *c, uint16 slave, uint16 i, uint8 su, uint8 v)
+   { return ecx_SDOwrite(c,slave,i,su,FALSE,1,&v,EC_TIMEOUTRXM)>0; }
+static int sdo_w16(ecx_contextt *c, uint16 slave, uint16 i, uint8 su, uint16 v)
+   { uint16 x=htoes(v); return ecx_SDOwrite(c,slave,i,su,FALSE,2,&x,EC_TIMEOUTRXM)>0; }
+static int sdo_w32(ecx_contextt *c, uint16 slave, uint16 i, uint8 su, uint32 v)
+   { uint32 x=htoel(v); return ecx_SDOwrite(c,slave,i,su,FALSE,4,&x,EC_TIMEOUTRXM)>0; }
 
-/* ---- CiA402 helpers ---- */
+/* ---- CiA402 状态辅助函数 ---- */
 static const char *cia402_str(uint16 sw) {
    if (sw & 0x0008) return "FAULT";
    if ((sw & 0x004f) == 0x0040) return "switch-on-disabled";
@@ -123,7 +141,7 @@ static const char *cia402_str(uint16 sw) {
 }
 static int is_oe(uint16 sw) { return (sw & 0x006f) == 0x0027; }
 
-/* ---- PDO map discovery ---- */
+/* ---- PDO 映射解析 ---- */
 static void remember(ServoMap *m, uint16 idx, uint8 sub, int off, int len) {
    if (sub != 0) return;
    PdoEntry *e = NULL;
@@ -142,18 +160,18 @@ static void remember(ServoMap *m, uint16 idx, uint8 sub, int off, int len) {
    if (e) { e->present = 1; e->bit_offset = off; e->bit_length = len; }
 }
 
-static int read_map(ecx_contextt *c, ServoMap *m, uint16 assign, int boff) {
+static int read_map(ecx_contextt *c, uint16 slave, ServoMap *m, uint16 assign, int boff) {
    uint8 pc = 0, ec = 0; uint16 pi = 0; uint32 mp = 0; int sz;
-   sz = 1; if (ecx_SDOread(c, SERVO_SLAVE, assign, 0x00, FALSE, &sz, &pc, EC_TIMEOUTRXM) <= 0) return boff;
+   sz = 1; if (ecx_SDOread(c, slave, assign, 0x00, FALSE, &sz, &pc, EC_TIMEOUTRXM) <= 0) return boff;
    for (int i = 1; i <= pc; i++) {
       sz = 2; pi = 0;
-      if (ecx_SDOread(c, SERVO_SLAVE, assign, (uint8)i, FALSE, &sz, &pi, EC_TIMEOUTRXM) <= 0) return boff;
+      if (ecx_SDOread(c, slave, assign, (uint8)i, FALSE, &sz, &pi, EC_TIMEOUTRXM) <= 0) return boff;
       pi = etohs(pi);
       sz = 1; ec = 0;
-      if (ecx_SDOread(c, SERVO_SLAVE, pi, 0x00, FALSE, &sz, &ec, EC_TIMEOUTRXM) <= 0) return boff;
+      if (ecx_SDOread(c, slave, pi, 0x00, FALSE, &sz, &ec, EC_TIMEOUTRXM) <= 0) return boff;
       for (int j = 1; j <= ec; j++) {
          sz = 4; mp = 0;
-         if (ecx_SDOread(c, SERVO_SLAVE, pi, (uint8)j, FALSE, &sz, &mp, EC_TIMEOUTRXM) <= 0) return boff;
+         if (ecx_SDOread(c, slave, pi, (uint8)j, FALSE, &sz, &mp, EC_TIMEOUTRXM) <= 0) return boff;
          mp = etohl(mp);
          uint16 idx = (uint16)(mp >> 16);
          uint8  sub = (uint8)((mp >> 8) & 0xff);
@@ -166,20 +184,20 @@ static int read_map(ecx_contextt *c, ServoMap *m, uint16 assign, int boff) {
    return boff;
 }
 
-/* ---- scan fixed PDOs for one containing 0x60FF + 0x6040 ---- */
-static int find_and_assign_pv_pdo(ecx_contextt *c)
+/* ---- 扫描固定 RxPDO，查找同时包含 0x6040 和 0x60FF 的 PDO ---- */
+static int find_and_assign_pv_pdo(ecx_contextt *c, uint16 slave)
 {
    int sz;
-   printf("Scanning fixed RxPDOs for 0x6040+0x60FF...\n");
+   printf("Slave %u: scanning fixed RxPDOs for 0x6040+0x60FF...\n", slave);
    for (uint16 idx = 0x1600; idx <= 0x17ff; idx++) {
       uint8 cnt = 0; sz = 1;
-      if (ecx_SDOread(c, SERVO_SLAVE, idx, 0x00, FALSE, &sz, &cnt, EC_TIMEOUTRXM) <= 0) {
+      if (ecx_SDOread(c, slave, idx, 0x00, FALSE, &sz, &cnt, EC_TIMEOUTRXM) <= 0) {
          drain_errs(c); continue;
       }
       int has_6040 = 0, has_60ff = 0;
       for (int j = 1; j <= cnt && !(has_6040 && has_60ff); j++) {
          uint32 m = 0; sz = 4;
-         if (ecx_SDOread(c, SERVO_SLAVE, idx, (uint8)j, FALSE, &sz, &m, EC_TIMEOUTRXM) > 0) {
+         if (ecx_SDOread(c, slave, idx, (uint8)j, FALSE, &sz, &m, EC_TIMEOUTRXM) > 0) {
             m = etohl(m);
             if ((m >> 16) == 0x6040) has_6040 = 1;
             if ((m >> 16) == 0x60ff) has_60ff = 1;
@@ -187,24 +205,27 @@ static int find_and_assign_pv_pdo(ecx_contextt *c)
       }
       if (has_6040 && has_60ff) {
          printf("  Found PV-compatible PDO 0x%04x\n", idx);
-         if (!sdo_w8(c, 0x1c12, 0x00, 0)) { drain_errs(c); return 0; }
-         if (!sdo_w16(c, 0x1c12, 0x01, idx)) { drain_errs(c); return 0; }
-         if (!sdo_w8(c, 0x1c12, 0x00, 1)) { drain_errs(c); return 0; }
+         if (!sdo_w8(c, slave, 0x1c12, 0x00, 0)) { drain_errs(c); return 0; }
+         if (!sdo_w16(c, slave, 0x1c12, 0x01, idx)) { drain_errs(c); return 0; }
+         if (!sdo_w8(c, slave, 0x1c12, 0x00, 1)) { drain_errs(c); return 0; }
          return 1;
       }
       drain_errs(c);
    }
-   printf("  No fixed PDO with 0x60FF found — drive may need manual PDO config\n");
+   printf("  No fixed PDO with 0x60FF found 鈥?drive may need manual PDO config\n");
    return 0;
 }
 
 static int pv_pdo_cb(ecx_contextt *c, uint16 slave)
 {
-   if (slave != SERVO_SLAVE) return 0;
-   return find_and_assign_pv_pdo(c);
+   if (!g_pdo_bus) return 0;
+   for (int i = 0; i < g_pdo_bus->axis_count; i++)
+      if (g_pdo_bus->axis[i].slave == slave)
+         return find_and_assign_pv_pdo(c, slave);
+   return 0;
 }
 
-/* ---- cyclic thread ---- */
+/* ---- EtherCAT 周期通信线程 ---- */
 static void add_ns(ec_timet *t, int64 ns) {
    ec_timet a; a.tv_nsec = ns % 1000000000; a.tv_sec = (ns - a.tv_nsec) / 1000000000;
    osal_timespecadd(t, &a, t);
@@ -235,44 +256,70 @@ static void stop_thread(ServoBus *b) {
    b->thread_run = 0; pthread_join(b->thread, NULL);
 }
 
-/* ---- bus init ---- */
+static ec_slavet *axis_slave(ServoBus *b, ServoAxis *a)
+{
+   return &b->ctx.slavelist[a->slave];
+}
+
+static int axis_ready(ServoAxis *a)
+{
+   return a->map.controlword.present &&
+          a->map.statusword.present &&
+          a->map.target_velocity.present;
+}
+
+/* ---- EtherCAT 总线初始化 ---- */
 static int bus_init(ServoBus *b, const char *iface, uint32 cyc_us)
 {
    ecx_contextt *c = &b->ctx;
    memset(b, 0, sizeof(*b));
    b->cycle_us = cyc_us ? cyc_us : DEFAULT_CYCLE_US;
    b->cycle_ns = b->cycle_us * 1000;
+   b->axis_count = SERVO_AXES;
+   for (int i = 0; i < b->axis_count; i++)
+      b->axis[i].slave = FIRST_SERVO_SLAVE + i;
 
    printf("Opening %s, cycle=%u us\n", iface, b->cycle_us);
    if (!ecx_init(c, iface)) { printf("No socket\n"); return 0; }
    if (ecx_config_init(c) <= 0) { printf("No slaves\n"); return 0; }
-   if (c->slavecount < SERVO_SLAVE) { printf("Slave %d missing\n", SERVO_SLAVE); return 0; }
+   if (c->slavecount < b->axis_count) { printf("Need %d servo slaves, found %d\n", b->axis_count, c->slavecount); return 0; }
 
    c->manualstatechange = 1;
-   c->slavelist[SERVO_SLAVE].PO2SOconfig = pv_pdo_cb;
+   g_pdo_bus = b;
+   for (int i = 0; i < b->axis_count; i++)
+      c->slavelist[b->axis[i].slave].PO2SOconfig = pv_pdo_cb;
    ecx_config_map_group(c, b->iomap, 0);
 
-   printf("RxPDO:\n"); read_map(c, &b->map, 0x1c12, 0);
-   printf("TxPDO:\n"); read_map(c, &b->map, 0x1c13, 0);
-   drain_errs(c);
-
-   if (!b->map.controlword.present || !b->map.statusword.present) { printf("Need 0x6040/0x6041\n"); return 0; }
-   if (!b->map.target_velocity.present) { printf("0x60FF not mapped — PDO scan failed?\n"); return 0; }
-
-   /* configure DC sync mode */
-   {  uint16 sm = htoes(2); uint32 cy = htoel(b->cycle_ns);
-      ecx_SDOwrite(c, SERVO_SLAVE, 0x1c32, 0x01, FALSE, 2, &sm, EC_TIMEOUTRXM);
-      ecx_SDOwrite(c, SERVO_SLAVE, 0x1c33, 0x01, FALSE, 2, &sm, EC_TIMEOUTRXM);
-      ecx_SDOwrite(c, SERVO_SLAVE, 0x1c32, 0x02, FALSE, 4, &cy, EC_TIMEOUTRXM);
-      ecx_SDOwrite(c, SERVO_SLAVE, 0x1c33, 0x02, FALSE, 4, &cy, EC_TIMEOUTRXM);
+   for (int i = 0; i < b->axis_count; i++) {
+      ServoAxis *a = &b->axis[i];
+      printf("Axis %d (slave %u) RxPDO:\n", i + 1, a->slave);
+      read_map(c, a->slave, &a->map, 0x1c12, 0);
+      printf("Axis %d (slave %u) TxPDO:\n", i + 1, a->slave);
+      read_map(c, a->slave, &a->map, 0x1c13, 0);
       drain_errs(c);
+
+      if (!axis_ready(a)) {
+         printf("Axis %d: need 0x6040/0x6041/0x60FF PDO entries\n", i + 1);
+         return 0;
+      }
    }
+
+   /* 配置 DC 同步模式 */
+   for (int i = 0; i < b->axis_count; i++) {
+      ServoAxis *a = &b->axis[i];
+      uint16 sm = htoes(2); uint32 cy = htoel(b->cycle_ns);
+      ecx_SDOwrite(c, a->slave, 0x1c32, 0x01, FALSE, 2, &sm, EC_TIMEOUTRXM);
+      ecx_SDOwrite(c, a->slave, 0x1c33, 0x01, FALSE, 2, &sm, EC_TIMEOUTRXM);
+      ecx_SDOwrite(c, a->slave, 0x1c32, 0x02, FALSE, 4, &cy, EC_TIMEOUTRXM);
+      ecx_SDOwrite(c, a->slave, 0x1c33, 0x02, FALSE, 4, &cy, EC_TIMEOUTRXM);
+   }
+   drain_errs(c);
 
    ecx_configdc(c);
    for (int i = 1; i <= c->slavecount; i++)
       if (c->slavelist[i].hasdc) ecx_dcsync0(c, i, TRUE, b->cycle_ns, 0);
 
-   /* → SAFE_OP → OP */
+   /* 切换状态：SAFE_OP -> OP */
    c->slavelist[0].state = EC_STATE_SAFE_OP; ecx_writestate(c, 0);
    ecx_statecheck(c, 0, EC_STATE_SAFE_OP, EC_TIMEOUTSTATE * 4);
    if (c->slavelist[0].state != EC_STATE_SAFE_OP) { printf("FAIL SAFE_OP\n"); return 0; }
@@ -284,13 +331,16 @@ static int bus_init(ServoBus *b, const char *iface, uint32 cyc_us)
       if (c->slavelist[0].state == EC_STATE_OPERATIONAL) {
          b->expected_wkc = c->grouplist[0].outputsWKC * 2 + c->grouplist[0].inputsWKC;
          printf("OP OK, expected WKC=%d\n", b->expected_wkc);
-         /* prime safe outputs */
-         {  ec_slavet *s = &c->slavelist[SERVO_SLAVE];
-            pdo_w16(s, &b->map.controlword, 0x0006);
-            pdo_w8(s, &b->map.modes_of_operation, 0);
-            pdo_w32(s, &b->map.target_velocity, 0);
-            roundtrip(b);
+         /* 预置安全输出，避免启动瞬间产生非预期动作 */
+         for (int j = 0; j < b->axis_count; j++) {
+            ServoAxis *a = &b->axis[j];
+            ec_slavet *s = axis_slave(b, a);
+            pdo_w16(s, &a->map.controlword, 0x0006);
+            if (a->map.modes_of_operation.present)
+               pdo_w8(s, &a->map.modes_of_operation, 0);
+            pdo_w32(s, &a->map.target_velocity, 0);
          }
+         roundtrip(b);
          if (!start_thread(b)) { printf("Thread fail\n"); return 0; }
          sleep_cyc(b, 200);
          return 1;
@@ -300,96 +350,98 @@ static int bus_init(ServoBus *b, const char *iface, uint32 cyc_us)
    printf("FAIL OP\n"); return 0;
 }
 
-/* ---- CiA402 enable (PV mode) ---- */
-static int servo_enable(ServoBus *b)
+/* ---- CiA402 使能流程（PV 模式） ---- */
+static int servo_enable_axis(ServoBus *b, ServoAxis *a)
 {
    ecx_contextt *c = &b->ctx;
-   ec_slavet *s = &c->slavelist[SERVO_SLAVE];
-   uint16 sw = pdo_r16(s, &b->map.statusword);
+   ec_slavet *s = axis_slave(b, a);
+   uint16 sw = pdo_r16(s, &a->map.statusword);
+   printf("Axis slave %u: enable PV mode\n", a->slave);
 
-   /* fault reset if needed */
+   /* 如有故障，先执行故障复位 */
    if (sw & 0x0008) {
       printf("Fault (sw=0x%04x err=0x%04x), resetting...\n",
-             sw, b->map.error_code.present ? pdo_r16(s, &b->map.error_code) : 0);
+             sw, a->map.error_code.present ? pdo_r16(s, &a->map.error_code) : 0);
       for (int j = 0; j < 3; j++) {
-         pdo_w16(s, &b->map.controlword, 0x0080); sleep_cyc(b, 100);
-         pdo_w16(s, &b->map.controlword, 0x0000); sleep_cyc(b, 100);
-         sw = pdo_r16(s, &b->map.statusword);
+         pdo_w16(s, &a->map.controlword, 0x0080); sleep_cyc(b, 100);
+         pdo_w16(s, &a->map.controlword, 0x0000); sleep_cyc(b, 100);
+         sw = pdo_r16(s, &a->map.statusword);
          if (!(sw & 0x0008)) { printf("Fault cleared\n"); goto ok; }
       }
-      sdo_w32(c, 0x203f, 0x00, 0); sleep_cyc(b, 100);
-      pdo_w16(s, &b->map.controlword, 0x0080); sleep_cyc(b, 100);
-      pdo_w16(s, &b->map.controlword, 0x0000); sleep_cyc(b, 100);
-      sw = pdo_r16(s, &b->map.statusword);
-      if (sw & 0x0008) { printf("Fault persists — use InoDriveShop reset\n"); return 0; }
+      sdo_w32(c, a->slave, 0x203f, 0x00, 0); sleep_cyc(b, 100);
+      pdo_w16(s, &a->map.controlword, 0x0080); sleep_cyc(b, 100);
+      pdo_w16(s, &a->map.controlword, 0x0000); sleep_cyc(b, 100);
+      sw = pdo_r16(s, &a->map.statusword);
+      if (sw & 0x0008) { printf("Fault persists 鈥?use InoDriveShop reset\n"); return 0; }
       printf("Fault cleared (SDO)\n");
    }
 ok:
 
-   /* set PV mode + profile accel/decel */
-   printf("Mode → PV (3)\n"); sdo_w8(c, 0x6060, 0x00, MODE_PV);
+   /* 设置 PV 模式及轮廓加减速度 */
+   printf("Mode -> PV (3)\n"); sdo_w8(c, a->slave, 0x6060, 0x00, MODE_PV);
    printf("0x6083=%u 0x6084=%u\n", ACCEL_DEFAULT, DECEL_DEFAULT);
-   sdo_w32(c, 0x6083, 0x00, ACCEL_DEFAULT);
-   sdo_w32(c, 0x6084, 0x00, DECEL_DEFAULT);
+   sdo_w32(c, a->slave, 0x6083, 0x00, ACCEL_DEFAULT);
+   sdo_w32(c, a->slave, 0x6084, 0x00, DECEL_DEFAULT);
    drain_errs(c); sleep_cyc(b, 20);
 
-   /* write max_profile_velocity via SDO + PDO */
-   sdo_w32(c, 0x607f, 0x00, MAX_VELOCITY);
-   if (b->map.max_profile_velocity.present)
-      pdo_w32(s, &b->map.max_profile_velocity, MAX_VELOCITY);
+   /* 通过 SDO/PDO 写入最大轮廓速度 */
+   sdo_w32(c, a->slave, 0x607f, 0x00, MAX_VELOCITY);
+   if (a->map.max_profile_velocity.present)
+      pdo_w32(s, &a->map.max_profile_velocity, MAX_VELOCITY);
 
-   /* Start CiA402 state machine from current state.
-    * Shutdown (0x0006) reaches ready-to-switch-on from any non-fault state.
-    * Retry up to 5 times — drive internal init (power stage, encoder, DC lock)
-    * takes variable time after OP is reached. */
-   for (int attempt = 0; attempt < 10; attempt++) {
+   /* 从当前状态启动 CiA402 状态机。
+    * 非故障状态下，Shutdown（0x0006）可进入 ready-to-switch-on。
+    * 驱动器进入 OP 后，功率级、编码器、DC 同步等内部初始化耗时不固定，
+    * 因此这里允许多次重试。 */
+   for (int attempt = 0; attempt < 30; attempt++) {
       if (attempt > 0) {
          printf("Retry %d/10, waiting 1000ms...\n", attempt + 1);
          sleep_cyc(b, 1000);
       }
 
-      sw = pdo_r16(s, &b->map.statusword);
+      sw = pdo_r16(s, &a->map.statusword);
       printf("Attempt %d: sw=0x%04x (%s)\n", attempt + 1, sw, cia402_str(sw));
       if (sw & 0x0008) { printf("  Fault detected, aborting\n"); return 0; }
 
-      /* state machine: shutdown → switch-on → enable-operation */
-      pdo_w32(s, &b->map.target_velocity, 0);
+      /* 状态机流程：shutdown -> switch-on -> enable-operation */
+      pdo_w32(s, &a->map.target_velocity, 0);
 
-      /* shutdown → ready-to-switch-on */
+      /* shutdown -> ready-to-switch-on */
       int ok_rts = 0;
       for (int i = 0; i < 2000; i++) {
-         pdo_w16(s, &b->map.controlword, 0x0006);
+         pdo_w16(s, &a->map.controlword, 0x0006);
          osal_usleep(b->cycle_us);
-         sw = pdo_r16(s, &b->map.statusword);
+         sw = pdo_r16(s, &a->map.statusword);
          if ((sw & 0x006f) == 0x0021) { ok_rts = 1; break; }
       }
       if (!ok_rts) { printf("  shutdown timeout (sw=0x%04x)\n", sw); continue; }
 
-      /* switch-on → switched-on */
+      /* switch-on -> switched-on */
       int ok_so = 0;
       for (int i = 0; i < 2000; i++) {
-         pdo_w16(s, &b->map.controlword, 0x0007);
+         pdo_w16(s, &a->map.controlword, 0x0007);
          osal_usleep(b->cycle_us);
-         sw = pdo_r16(s, &b->map.statusword);
+         sw = pdo_r16(s, &a->map.statusword);
          if ((sw & 0x006f) == 0x0023) { ok_so = 1; break; }
       }
       if (!ok_so) { printf("  switch-on timeout (sw=0x%04x)\n", sw); continue; }
 
-      /* enable-operation → operation-enabled */
-      pdo_w32(s, &b->map.target_velocity, 0);
+      /* enable-operation -> operation-enabled */
+      pdo_w32(s, &a->map.target_velocity, 0);
       for (int i = 0; i < 2000; i++) {
-         pdo_w16(s, &b->map.controlword, 0x000f);
+         pdo_w16(s, &a->map.controlword, 0x000f);
          osal_usleep(b->cycle_us);
-         sw = pdo_r16(s, &b->map.statusword);
+         sw = pdo_r16(s, &a->map.statusword);
          if (sw & 0x0008) {
             printf("  FAULT during enable (sw=0x%04x err=0x%04x)\n",
-                   sw, b->map.error_code.present ? pdo_r16(s, &b->map.error_code) : 0);
+                   sw, a->map.error_code.present ? pdo_r16(s, &a->map.error_code) : 0);
             return 0;
          }
          if (is_oe(sw)) {
             printf("Enabled (OP), sw=0x%04x\n", sw);
-            if (b->map.modes_of_operation.present)
-               pdo_w8(s, &b->map.modes_of_operation, MODE_PV);
+            if (a->map.modes_of_operation.present)
+               pdo_w8(s, &a->map.modes_of_operation, MODE_PV);
+            a->enabled = 1;
             return 1;
          }
       }
@@ -399,98 +451,112 @@ ok:
    return 0;
 }
 
-/* ---- PV velocity run ---- */
-static void motor_run(ServoBus *b, int32 vel)
+static void axis_write_velocity(ServoBus *b, ServoAxis *a, int32 vel)
 {
-   ec_slavet *s = &b->ctx.slavelist[SERVO_SLAVE];
+   ec_slavet *s = axis_slave(b, a);
 
+   if (a->map.modes_of_operation.present)
+      pdo_w8(s, &a->map.modes_of_operation, MODE_PV);
+   if (a->map.max_profile_velocity.present)
+      pdo_w32(s, &a->map.max_profile_velocity, MAX_VELOCITY);
+   pdo_w32(s, &a->map.target_velocity, vel);
+   pdo_w16(s, &a->map.controlword, 0x000f);
+   a->target_velocity = vel;
+}
+
+/* ---- PV 速度运行控制 ---- */
+static void motor_run_selected(ServoBus *b, int mask, const int32 vel[])
+{
    g_in_motion  = 1;
    g_stop_motion = 0;
-   printf("Running at %d (drive handles ramp). Ctrl-C to stop.\n", vel);
+   printf("Running selected axes (drive handles ramp). Ctrl-C to stop.\n");
 
-   if (b->map.modes_of_operation.present)
-      pdo_w8(s, &b->map.modes_of_operation, MODE_PV);
-   if (b->map.max_profile_velocity.present)
-      pdo_w32(s, &b->map.max_profile_velocity, MAX_VELOCITY);
-   pdo_w32(s, &b->map.target_velocity, vel);
-   pdo_w16(s, &b->map.controlword, 0x000f);
+   for (int i = 0; i < b->axis_count; i++)
+      if (mask & (1 << i))
+         axis_write_velocity(b, &b->axis[i], vel[i]);
 
    while (!g_stop_motion) {
-      uint16 sw = pdo_r16(s, &b->map.statusword);
-      if (sw & 0x0008) { printf("* FAULT 0x%04x\n", sw); break; }
-      if (!is_oe(sw))  { printf("Lost OP (0x%04x)\n", sw); break; }
-      if (b->map.modes_of_operation.present)
-         pdo_w8(s, &b->map.modes_of_operation, MODE_PV);
-      if (b->map.max_profile_velocity.present)
-         pdo_w32(s, &b->map.max_profile_velocity, MAX_VELOCITY);
-      pdo_w32(s, &b->map.target_velocity, vel);
-      pdo_w16(s, &b->map.controlword, 0x000f);
+      for (int i = 0; i < b->axis_count; i++) {
+         if (!(mask & (1 << i))) continue;
+         ServoAxis *a = &b->axis[i];
+         ec_slavet *s = axis_slave(b, a);
+         uint16 sw = pdo_r16(s, &a->map.statusword);
+         if (sw & 0x0008) { printf("* Axis %d FAULT 0x%04x\n", i + 1, sw); g_stop_motion = 1; break; }
+         if (!is_oe(sw))  { printf("Axis %d lost OP (0x%04x)\n", i + 1, sw); g_stop_motion = 1; break; }
+         axis_write_velocity(b, a, vel[i]);
+      }
       osal_usleep(b->cycle_us);
    }
 
    printf("Stopping...\n");
-   if (b->map.modes_of_operation.present)
-      pdo_w8(s, &b->map.modes_of_operation, MODE_PV);
-   if (b->map.max_profile_velocity.present)
-      pdo_w32(s, &b->map.max_profile_velocity, MAX_VELOCITY);
-   pdo_w32(s, &b->map.target_velocity, 0);
-   pdo_w16(s, &b->map.controlword, 0x000f);
+   for (int i = 0; i < b->axis_count; i++)
+      if (mask & (1 << i))
+         axis_write_velocity(b, &b->axis[i], 0);
    sleep_cyc(b, 500);
    g_in_motion = 0;
    printf("Stopped (still in OP)\n");
 }
 
-/* ---- CiA402 disable (called while cyclic thread is RUNNING) ---- */
-static void servo_disable(ServoBus *b)
+static void motor_run_axis(ServoBus *b, ServoAxis *a, int axis_no, int32 vel)
 {
-   ec_slavet *s = &b->ctx.slavelist[SERVO_SLAVE];
-   uint16 sw = pdo_r16(s, &b->map.statusword);
-   printf("Disabling CiA402...\n");
+   int32 v[SERVO_AXES] = { 0 };
+   v[axis_no - 1] = vel;
+   printf("Axis %d (slave %u) target velocity %d\n", axis_no, a->slave, vel);
+   motor_run_selected(b, 1 << (axis_no - 1), v);
+}
+
+/* ---- CiA402 去使能流程（周期线程仍在运行时调用） ---- */
+static void servo_disable_axis(ServoBus *b, ServoAxis *a)
+{
+   ec_slavet *s = axis_slave(b, a);
+   uint16 sw = pdo_r16(s, &a->map.statusword);
+   printf("Axis slave %u: disabling CiA402...\n", a->slave);
 
    if ((sw & 0x006f) == 0x0040) { printf("  Already disabled\n"); return; }
    if (sw & 0x0008) { printf("  In fault, skipping\n"); return; }
 
-   /* Stage 1: operation-enabled → switched-on */
+   /* 第 1 步：operation-enabled -> switched-on */
    if ((sw & 0x006f) == 0x0027) {
       printf("  disable-op...\n");
       for (int i = 0; i < 500; i++) {
-         pdo_w16(s, &b->map.controlword, 0x0007);
-         pdo_w32(s, &b->map.target_velocity, 0);
+         pdo_w16(s, &a->map.controlword, 0x0007);
+         pdo_w32(s, &a->map.target_velocity, 0);
          osal_usleep(b->cycle_us);
-         sw = pdo_r16(s, &b->map.statusword);
+         sw = pdo_r16(s, &a->map.statusword);
          if ((sw & 0x006f) == 0x0023 || (sw & 0x006f) == 0x0021) break;
       }
    }
-   /* Stage 2: → switch-on-disabled */
+   /* 第 2 步：进入 switch-on-disabled */
    if ((sw & 0x006f) != 0x0040) {
       printf("  disable-voltage...\n");
       for (int i = 0; i < 500; i++) {
-         pdo_w16(s, &b->map.controlword, 0x0000);
-         pdo_w32(s, &b->map.target_velocity, 0);
+         pdo_w16(s, &a->map.controlword, 0x0000);
+         pdo_w32(s, &a->map.target_velocity, 0);
          osal_usleep(b->cycle_us);
-         if ((pdo_r16(s, &b->map.statusword) & 0x006f) == 0x0040) { printf("  OK\n"); return; }
+         if ((pdo_r16(s, &a->map.statusword) & 0x006f) == 0x0040) { printf("  OK\n"); return; }
       }
    }
-   printf("  sw=0x%04x\n", pdo_r16(s, &b->map.statusword));
+   printf("  sw=0x%04x\n", pdo_r16(s, &a->map.statusword));
 }
 
-/* ---- safe shutdown (like InoDriveShop) ---- */
+/* ---- 安全退出流程（参考 InoDriveShop 的下电顺序） ---- */
 static void bus_shutdown(ServoBus *b)
 {
    ecx_contextt *c = &b->ctx;
    printf("=== Safe shutdown ===\n");
 
-   /* 1. CiA402 disable (cyclic thread still running!) */
-   servo_disable(b);
+   /* 1. 执行 CiA402 去使能，此时周期线程必须保持运行 */
+   for (int i = 0; i < b->axis_count; i++)
+      servo_disable_axis(b, &b->axis[i]);
 
-   /* 2. Stop cyclic PDO */
+   /* 2. 停止周期 PDO 通信 */
    printf("Stop cyclic...\n"); stop_thread(b);
 
-   /* 3. EtherCAT state: OP(8) → SAFE_OP(4) → PRE_OP(2) → INIT(1) */
+   /* 3. EtherCAT 状态切换：OP(8) -> SAFE_OP(4) -> PRE_OP(2) -> INIT(1) */
    int states[] = { EC_STATE_SAFE_OP, EC_STATE_PRE_OP, EC_STATE_INIT };
    const char *names[] = { "SAFE_OP", "PRE_OP", "INIT" };
    for (int i = 0; i < 3; i++) {
-      printf("  → %s\n", names[i]);
+      printf("  鈫?%s\n", names[i]);
       c->slavelist[0].state = states[i]; ecx_writestate(c, 0);
       for (int j = 0; j < 200; j++) {
          roundtrip(b); ecx_statecheck(c, 0, states[i], b->cycle_us);
@@ -499,42 +565,86 @@ static void bus_shutdown(ServoBus *b)
       }
    }
 
-   /* 4. Disable DC sync */
+   /* 4. 关闭 DC 同步 */
    for (int i = 1; i <= c->slavecount; i++)
       if (c->slavelist[i].DCactive) ecx_dcsync0(c, i, FALSE, 0, 0);
 
-   /* 5. Close */
+   /* 5. 关闭 EtherCAT 主站连接 */
    ecx_close(c);
    printf("=== Done ===\n");
 }
 
-/* ---- diagnostics ---- */
-static void show_status(ServoBus *b)
+/* ---- 诊断信息打印 ---- */
+static void show_status_axis(ServoBus *b, ServoAxis *a, int axis_no)
 {
    ecx_contextt *c = &b->ctx;
-   ec_slavet *s = &c->slavelist[SERVO_SLAVE];
-   uint16 sw = pdo_r16(s, &b->map.statusword);
-   printf("Statusword: 0x%04x (%s)\n", sw, cia402_str(sw));
-   if (b->map.error_code.present) printf("Error: 0x%04x\n", pdo_r16(s, &b->map.error_code));
-   uint32 d; if (sdo_r32(c, 0x203f, 0x00, &d)) printf("0x203F: %08x\n", d);
-   int8 m; if (sdo_r8(c, 0x6061, 0x00, (uint8*)&m)) printf("Mode display: %d\n", m);
-   if (b->map.actual_position.present) printf("Pos: %d\n", pdo_r32(s, &b->map.actual_position));
-   printf("WKC=%d bad=%d cycle=%d\n", b->wkc, b->bad_wkc, b->cycle);
-   drain_errs(c);
+   ec_slavet *s = axis_slave(b, a);
+   uint16 sw = pdo_r16(s, &a->map.statusword);
+   printf("Axis %d (slave %u)\n", axis_no, a->slave);
+   printf("  Statusword: 0x%04x (%s)\n", sw, cia402_str(sw));
+   if (a->map.error_code.present) printf("Error: 0x%04x\n", pdo_r16(s, &a->map.error_code));
+   uint32 d; if (sdo_r32(c, a->slave, 0x203f, 0x00, &d)) printf("  0x203F: %08x\n", d);
+   int8 m; if (sdo_r8(c, a->slave, 0x6061, 0x00, (uint8*)&m)) printf("  Mode display: %d\n", m);
+   if (a->map.actual_position.present) printf("  Pos: %d\n", pdo_r32(s, &a->map.actual_position));
 }
 
-/* ---- main ---- */
+static void show_status(ServoBus *b)
+{
+   for (int i = 0; i < b->axis_count; i++)
+      show_status_axis(b, &b->axis[i], i + 1);
+   printf("WKC=%d bad=%d cycle=%d\n", b->wkc, b->bad_wkc, b->cycle);
+   drain_errs(&b->ctx);
+}
+
+/* ---- 主函数入口 ---- */
 static void usage(const char *p)
 {
    printf("Usage:\n");
-   printf("  %s IFACE enable [cycle_us]      Enable servo, prompt for velocity\n", p);
-   printf("  %s IFACE status [cycle_us]      Show diagnostics\n", p);
-   printf("  %s IFACE fault-reset [cycle_us] Reset fault\n", p);
+   printf("  %s IFACE enable [cycle_us]      Enable two servos, prompt for velocity\n", p);
+   printf("  %s IFACE status [cycle_us]      Show diagnostics for both servos\n", p);
+   printf("  %s IFACE fault-reset [cycle_us] Reset faults through enable sequence\n", p);
    printf("\nFlow:\n");
-   printf("  enable  → type a number (velocity) → motor runs\n");
-   printf("  Ctrl-C during run  → stops motion, stays in OP\n");
-   printf("  Ctrl-C at prompt   → safe shutdown\n");
-   printf("  q at prompt        → safe shutdown\n");
+   printf("  1 50000             run axis 1\n");
+   printf("  2 -50000            run axis 2\n");
+   printf("  both 50000 -50000   run both axes together\n");
+   printf("  all 0               run both axes at same velocity\n");
+   printf("  status              show diagnostics\n");
+   printf("  Ctrl-C during run   stops selected motion, stays in OP\n");
+   printf("  q at prompt         safe shutdown\n");
+}
+
+static int enable_all_axes(ServoBus *b)
+{
+   for (int i = 0; i < b->axis_count; i++)
+      if (!servo_enable_axis(b, &b->axis[i]))
+         return 0;
+   return 1;
+}
+
+static int axes_ok(ServoBus *b)
+{
+   for (int i = 0; i < b->axis_count; i++) {
+      ServoAxis *a = &b->axis[i];
+      ec_slavet *s = axis_slave(b, a);
+      uint16 sw = pdo_r16(s, &a->map.statusword);
+      if (sw & 0x0008) { printf("Axis %d fault (0x%04x)\n", i + 1, sw); return 0; }
+      if (!is_oe(sw)) { printf("Axis %d not operation-enabled (0x%04x)\n", i + 1, sw); return 0; }
+   }
+   return 1;
+}
+
+static int parse_velocity(const char *text, int32 *vel)
+{
+   char *end;
+   long v = strtol(text, &end, 0);
+   while (*end && isspace((unsigned char)*end)) end++;
+   if (end == text || *end) return 0;
+   if (labs(v) > MAX_VELOCITY) {
+      printf("Too large (max %d)\n", MAX_VELOCITY);
+      return 0;
+   }
+   *vel = (int32)v;
+   return 1;
 }
 
 int main(int argc, char **argv)
@@ -555,25 +665,25 @@ int main(int argc, char **argv)
    else if (strcmp(cmd, "fault-reset") == 0) {
       if (!bus_init(&bus, argv[1], cyc)) { ecx_close(&bus.ctx); return 1; }
       started = 1;
-      /* fault reset is embedded in servo_enable */
-      servo_enable(&bus);
+      /* 故障复位逻辑已包含在 servo_enable 内部 */
+      enable_all_axes(&bus);
       show_status(&bus);
    }
    else if (strcmp(cmd, "enable") == 0) {
       if (!bus_init(&bus, argv[1], cyc)) { ecx_close(&bus.ctx); return 1; }
       started = 1;
-      if (!servo_enable(&bus)) { ok = 0; goto done; }
+      if (!enable_all_axes(&bus)) { ok = 0; goto done; }
 
-      /* ---- prompt loop ---- */
+      /* ---- 命令行交互循环 ---- */
       signal(SIGINT, on_signal);
       signal(SIGTERM, on_signal);
       g_running = 1;
-      printf("Ready. Enter velocity value (e.g. 50000) to run, 'q' to quit.\n");
+      printf("Ready. Commands: '1 vel', '2 vel', 'both v1 v2', 'all vel', 'status', 'q'.\n");
 
       while (g_running) {
          printf("> "); fflush(stdout);
 
-         /* read one line */
+         /* 读取一行命令 */
          char line[64]; int pos = 0;
          while (pos < (int)sizeof(line) - 1) {
             char ch;
@@ -584,30 +694,63 @@ int main(int argc, char **argv)
          line[pos] = '\0';
          if (!g_running) break;
 
-         /* check for faults */
-         {
-            ec_slavet *s = &bus.ctx.slavelist[SERVO_SLAVE];
-            uint16 sw = pdo_r16(s, &bus.map.statusword);
-            if ((sw & 0x0008) && !is_oe(sw)) {
-               printf("Fault (0x%04x)\n", sw); g_running = 0; break;
-            }
-         }
-
          if (line[0] == 'q' || line[0] == 'Q') break;
          if (line[0] == '\0') continue;
 
-         /* parse velocity */
-         char *end; int32 vel = (int32)strtol(line, &end, 0);
-         if (end == line) { printf("? Enter a number or 'q'\n"); continue; }
-         if (abs(vel) > MAX_VELOCITY) { printf("Too large (max %d)\n", MAX_VELOCITY); continue; }
+         char *tok = strtok(line, " \t\r");
+         if (!tok) continue;
 
-         /* run */
-         {
-            ec_slavet *s = &bus.ctx.slavelist[SERVO_SLAVE];
-            if (!is_oe(pdo_r16(s, &bus.map.statusword))) {
-               printf("Not operation-enabled\n"); continue;
+         if (strcmp(tok, "status") == 0) {
+            show_status(&bus);
+            continue;
+         }
+
+         if (!axes_ok(&bus)) { g_running = 0; break; }
+
+         if (strcmp(tok, "both") == 0) {
+            char *t1 = strtok(NULL, " \t\r");
+            char *t2 = strtok(NULL, " \t\r");
+            int32 vel[SERVO_AXES] = { 0 };
+            if (!t1 || !t2 || !parse_velocity(t1, &vel[0]) || !parse_velocity(t2, &vel[1])) {
+               printf("? Usage: both <axis1_vel> <axis2_vel>\n");
+               continue;
             }
-            motor_run(&bus, vel);
+            motor_run_selected(&bus, 0x03, vel);
+            continue;
+         }
+
+         if (strcmp(tok, "all") == 0) {
+            char *tv = strtok(NULL, " \t\r");
+            int32 v, vel[SERVO_AXES] = { 0 };
+            if (!tv || !parse_velocity(tv, &v)) {
+               printf("? Usage: all <velocity>\n");
+               continue;
+            }
+            for (int i = 0; i < bus.axis_count; i++) vel[i] = v;
+            motor_run_selected(&bus, (1 << bus.axis_count) - 1, vel);
+            continue;
+         }
+
+         if ((strcmp(tok, "1") == 0) || (strcmp(tok, "2") == 0)) {
+            int axis_no = atoi(tok);
+            char *tv = strtok(NULL, " \t\r");
+            int32 vel;
+            if (!tv || !parse_velocity(tv, &vel)) {
+               printf("? Usage: %d <velocity>\n", axis_no);
+               continue;
+            }
+            motor_run_axis(&bus, &bus.axis[axis_no - 1], axis_no, vel);
+            continue;
+         }
+
+         {
+            int32 vel;
+            if (parse_velocity(tok, &vel)) {
+               printf("Legacy input: applying velocity to axis 1\n");
+               motor_run_axis(&bus, &bus.axis[0], 1, vel);
+            } else {
+               printf("? Commands: 1 vel, 2 vel, both v1 v2, all vel, status, q\n");
+            }
          }
       }
    }
