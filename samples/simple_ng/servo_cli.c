@@ -1,4 +1,4 @@
-﻿/** \file
+/** \file
  * \brief 简单 EtherCAT 伺服速度控制程序（PV 模式）。
  *
  * 加减速由驱动器内部根据轮廓加速度（0x6083）
@@ -313,6 +313,19 @@ static uint16 axis_output_controlword(ServoBus *b, ServoAxis *a)
    return v;
 }
 
+static int32 axis_output_target_velocity(ServoBus *b, ServoAxis *a)
+{
+   ec_slavet *s = axis_slave(b, a);
+   uint8 *p = e_ptr(s, &a->map.target_velocity, 1);
+   int32 v = 0;
+
+   if (p && a->map.target_velocity.bit_length == 32) {
+      memcpy(&v, p, 4);
+      v = etohl(v);
+   }
+   return v;
+}
+
 /* ---- EtherCAT 总线初始化 ---- */
 static int bus_init(ServoBus *b, const char *iface, uint32 cyc_us)
 {
@@ -423,7 +436,7 @@ ok:
    /* 设置 PV 模式及轮廓加减速度 */
    printf("Mode -> PV (3)\n"); sdo_w8(c, a->slave, 0x6060, 0x00, MODE_PV);
    printf("0x6083=%u 0x6084=%u\n", ACCEL_DEFAULT, DECEL_DEFAULT);
-   sdo_w32(c, a->slave, 0x6083, 0x00, ACCEL_DEFAULT);
+   sdo_w32(c, a->slave, 0x6083, 0x00, ACCEL_DEFAULT);50
    sdo_w32(c, a->slave, 0x6084, 0x00, DECEL_DEFAULT);
    drain_errs(c); sleep_cyc(b, 20);
    {
@@ -573,6 +586,7 @@ static void motor_run_selected(ServoBus *b, int mask, const int32 vel[])
          axis_write_velocity(b, &b->axis[i], vel[i]);
    sleep_cyc(b, 5);
 
+   int tick = 0;
    while (!g_stop_motion) {
       for (int i = 0; i < b->axis_count; i++) {
          if (!(mask & (1 << i))) continue;
@@ -584,6 +598,23 @@ static void motor_run_selected(ServoBus *b, int mask, const int32 vel[])
          axis_write_velocity(b, a, vel[i]);
       }
       sleep_cyc(b, 1);
+
+      if (++tick >= 1000) {
+         tick = 0;
+         for (int i = 0; i < b->axis_count; i++) {
+            if (!(mask & (1 << i))) continue;
+            ServoAxis *a = &b->axis[i];
+            ec_slavet *s = axis_slave(b, a);
+            printf("Axis %d run: sw=0x%04x cw=0x%04x tv=%d pos=%d wkc=%d bad=%d\n",
+                   i + 1,
+                   pdo_r16(s, &a->map.statusword),
+                   axis_output_controlword(b, a),
+                   axis_output_target_velocity(b, a),
+                   a->map.actual_position.present ? pdo_r32(s, &a->map.actual_position) : 0,
+                   b->wkc,
+                   b->bad_wkc);
+         }
+      }
    }
 
    printf("Stopping...\n");
@@ -605,7 +636,7 @@ static void motor_run_axis(ServoBus *b, ServoAxis *a, int axis_no, int32 vel)
    motor_run_selected(b, 1 << (axis_no - 1), v);
 }
 
-/* ---- CiA402 去使能流程 ---- */
+/* ---- CiA402 去使能流程（周期线程仍在运行时调用） ---- */
 static void servo_disable_axis(ServoBus *b, ServoAxis *a)
 {
    ec_slavet *s = axis_slave(b, a);
@@ -621,7 +652,7 @@ static void servo_disable_axis(ServoBus *b, ServoAxis *a)
       for (int i = 0; i < 500; i++) {
          pdo_w16(s, &a->map.controlword, 0x0007);
          pdo_w32(s, &a->map.target_velocity, 0);
-         sleep_cyc(b, 1);
+         osal_usleep(b->cycle_us);
          sw = pdo_r16(s, &a->map.statusword);
          if ((sw & 0x006f) == 0x0023 || (sw & 0x006f) == 0x0021) break;
       }
@@ -632,7 +663,7 @@ static void servo_disable_axis(ServoBus *b, ServoAxis *a)
       for (int i = 0; i < 500; i++) {
          pdo_w16(s, &a->map.controlword, 0x0000);
          pdo_w32(s, &a->map.target_velocity, 0);
-         sleep_cyc(b, 1);
+         osal_usleep(b->cycle_us);
          if ((pdo_r16(s, &a->map.statusword) & 0x006f) == 0x0040) { printf("  OK\n"); return; }
       }
    }
@@ -645,14 +676,12 @@ static void bus_shutdown(ServoBus *b)
    ecx_contextt *c = &b->ctx;
    printf("=== Safe shutdown ===\n");
 
-   /* 1. 停止后台周期线程，后续由主线程独占 PDO 完成去使能 */
-   printf("Stop cyclic...\n"); stop_thread(b);
-
-   /* 2. 执行 CiA402 去使能，确认伺服先退出 operation-enabled */
+   /* 1. 执行 CiA402 去使能，此时周期线程必须保持运行 */
    for (int i = 0; i < b->axis_count; i++)
       servo_disable_axis(b, &b->axis[i]);
 
-   sleep_cyc(b, 200);
+   /* 2. 停止周期 PDO 通信 */
+   printf("Stop cyclic...\n"); stop_thread(b);
 
    /* 3. EtherCAT 状态切换：OP(8) -> SAFE_OP(4) -> PRE_OP(2) -> INIT(1) */
    int states[] = { EC_STATE_SAFE_OP, EC_STATE_PRE_OP, EC_STATE_INIT };
